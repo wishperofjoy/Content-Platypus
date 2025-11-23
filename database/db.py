@@ -10,7 +10,6 @@ load_dotenv()
 database_connection_string = os.getenv("MONGO_CONNECTION_STRING")
 
 print(database_connection_string)
-
 try:
     db_client = MongoClient(database_connection_string, tlsCAFile=certifi.where())
     database = db_client[__DATABASE_NAME__]

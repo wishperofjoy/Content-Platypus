@@ -22,7 +22,7 @@ workflows_collection = database[__COLLECTION_NAME__]
 def _remap_id(document: Dict) -> Dict:
     """Converts a document's '_id' (ObjectId) to a string 'id'."""
     if '_id' in document:
-        document['id'] = str(document.pop('_id'))
+        document['workflow_id'] = str(document.pop('_id'))
     return document
 
 def add_workflow_to_db(workflow_data: Dict) -> str:

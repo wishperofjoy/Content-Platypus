@@ -5,6 +5,7 @@ from fastapi import HTTPException, status
 from pymongo.results import InsertOneResult
 from bson import ObjectId
 from database.audio_db import create_audio_document
+from database.note_versions import create_initial_version
 
 __COLLECTION_NAME__ = "notes"
 
@@ -28,15 +29,28 @@ def add_new_note():
 
         # 4. Fetch the newly created document using the inserted_id
         created_note =  notes_collection.find_one({"_id": result.inserted_id})
+        print(created_note)
 
-        # 5. If the note is found, return it (it will be automatically serialized to JSON)
-        if created_note:
-            # Pydantic v2 can handle the ObjectId conversion automatically in the response_model
-            return created_note
-        
+        # 5. Create the initial version of the note
+        note_version = create_initial_version(str(created_note["_id"]))
+
+        notes_collection.update_one({"_id": result.inserted_id}, {"$push": {"versions": note_version}})
+        print("Note version added successfully")
+        # 6. If the note is found, return it (it will be automatically serialized to JSON)
+        created_note = notes_collection.find_one({"_id": result.inserted_id})
+        created_note["note_id"] = str(created_note["_id"])
+        del created_note["_id"]
+        return created_note
+
+    except HTTPException as e:
+        # Re-raise HTTPExceptions so FastAPI can handle them
+        raise e
+    except Exception as e:
+        # Catch any other unexpected errors
+        print(f"An unexpected error occurred: {e}")
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Note with id {result.inserted_id} not found after creation."
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An error occurred while adding note to the database."
         )
 
     except Exception as ex:
@@ -52,35 +66,9 @@ def get_all_notes_from_db():
     Retrieves all notes and populates the 'audio' field efficiently using
     a single MongoDB aggregation query with $lookup.
     """
-    pipeline = [
-        {
-            "$lookup": {
-                "from": "audio",              # The collection to join with
-                "localField": "audio_id",     # The field from the 'notes' collection
-                "foreignField": "_id",        # The field from the 'audio' collection
-                "as": "audio_object"          # The name for the new array field
-            }
-        },
-        {
-            "$addFields": {
-                # Create a new field 'audio' from the 'audio_object' array.
-                # If the array is not empty, take the first element.
-                # If it's empty (no match found), the field will be null.
-                "audio": { "$arrayElemAt": ["$audio_object", 0] }
-            }
-        },
-        {
-            "$project": {
-                # Remove the temporary 'audio_object' array and the original 'audio_id'
-                # to match the Pydantic response model.
-                "audio_object": 0,
-                "audio_id": 0 
-            }
-        }
-    ]
-    
-    # .aggregate() returns a cursor, so we convert it to a list
-    populated_notes = list(notes_collection.aggregate(pipeline))
+    populated_notes = list(notes_collection.find())
+    for note in populated_notes:
+        note['note_id'] = str(note.pop('_id'))
     return populated_notes
 
 async def add_audio_to_note_in_db(note_id: str, audio_file) -> dict:
@@ -91,8 +79,6 @@ async def add_audio_to_note_in_db(note_id: str, audio_file) -> dict:
         # 1. Create the audio document using your existing function.
         # This assumes `create_audio_document` returns a dictionary of the created document.
         new_audio_doc = await create_audio_document(audio_file)
-        print(new_audio_doc)
-        audio_id = new_audio_doc.inserted_id
 
         # 2. Validate the provided note_id to prevent errors.
         if not ObjectId.is_valid(note_id):
@@ -104,7 +90,7 @@ async def add_audio_to_note_in_db(note_id: str, audio_file) -> dict:
         # 3. Find the note by its ID and update it by setting the audio_id field.
         result = notes_collection.update_one(
             {"_id": ObjectId(note_id)},
-            {"$set": {"audio_id": audio_id}}
+            {"$set": {"audio": new_audio_doc}}
         )
 
         # 4. Check if any document was actually found and updated.
@@ -115,7 +101,7 @@ async def add_audio_to_note_in_db(note_id: str, audio_file) -> dict:
             )
 
         # 5. Return the ID of the new audio document as a string.
-        return {"audio_id": str(audio_id)}
+        return new_audio_doc
 
     except HTTPException as e:
         # Re-raise HTTPExceptions so FastAPI can handle them
@@ -132,10 +118,13 @@ def find_note(note_id : str):
     existing_note = notes_collection.find_one({"_id":note_id})
     return existing_note
 
-def update_note(note_id : str, update_dict : dict):
-    result  = notes_collection.update_one(
-        {"_id":note_id},
-        {"$set":update_dict}
-    )
 
-    return result
+def find_notes_latest_version(note_id : str):
+    note_id = ObjectId(note_id)
+    note = notes_collection.find_one({"_id":note_id})
+    note_versions = note["versions"]
+    if note_versions is None or len(note_versions) == 0:
+        return 0
+    return note_versions[-1]["version_number"]
+    
+        

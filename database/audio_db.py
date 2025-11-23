@@ -12,16 +12,17 @@ async def create_audio_document(file_data):
 
     try:
         response = await create_upload_file(file_data)
-        # print(response)
         date_time = datetime.utcnow()
-        # print(audio_collection)
         try:
             result = audio_collection.insert_one({
                 "blob_name":response["blob_name"],
                 "transcription_done":False,
-                "transscripted_text":None,
+                "transcripted_text":None,
                 "date_and_time":date_time
             })
+            audio_object = audio_collection.find_one({"_id": result.inserted_id})
+            audio_object["audio_id"] = str(audio_object["_id"])
+            del audio_object["_id"]
         except Exception as ex:
             raise HTTPException(status_code=500,detail = f"Audio was not added to the db. Try Again!! {ex}")
         
@@ -30,7 +31,7 @@ async def create_audio_document(file_data):
             status_code=status.HTTP_404_NOT_FOUND,
             details = "An unexpected error occurred on the server"
         )
-    return result
+    return audio_object
     
 def get_audio_document(audio_id: str) -> dict:
     """

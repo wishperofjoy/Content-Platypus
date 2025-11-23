@@ -1,8 +1,8 @@
 from fastapi import FastAPI,File,UploadFile,status, HTTPException
-from database.schema import  NoteDraftUpdate, NoteStatus
+from database.schema import  NoteDraftUpdate, NotesVersion, VersionReason
 from utils.audio import  generate_sas_url, download_blob
-from database.audio_db import create_audio_document, get_audio_document, update_audio_document_with_transcript
-from database.notes_db import add_new_note,get_all_notes_from_db,add_audio_to_note_in_db, find_note, update_note
+from database.audio_db import get_audio_document, update_audio_document_with_transcript
+from database.notes_db import add_new_note,get_all_notes_from_db,add_audio_to_note_in_db, find_note, find_notes_latest_version, notes_collection
 from database.workflow import get_workflow_by_id, list_workflows, add_workflow_to_db
 from database.checks import add_check_to_db , list_checks
 from database.schema import NoteDB, WorkflowExecutionResult
@@ -12,10 +12,18 @@ from typing import List
 from bson import ObjectId
 from speech import transcribe_stream_with_callbacks
 from datetime import datetime
+from fastapi.middleware.cors import CORSMiddleware
 
 app = FastAPI()
 
-
+# Add CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # In production, replace "*" with your frontend's origin
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 @app.post("/notes/add_note",response_model=NoteDB,status_code=status.HTTP_201_CREATED)
 def add_note():
@@ -59,31 +67,50 @@ async def add_notes_draft(note_id:str,note_data:NoteDraftUpdate):
             detail=f"Note with Id {note_id} not found"
         )
     
-    if existing_note.get("status") == NoteStatus.SUBMITTED.value:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="This note has already been submitted and cannot be edited"
-        )
-    
     update_payload = note_data.model_dump(exclude_unset=True)
-    
-    print(update_payload)
-    
-    update_payload["status"] = NoteStatus.DRAFT.value
-    update_payload["date_of_last_edit"] = datetime.utcnow()
+
+    new_note_version = find_notes_latest_version(note_id) + 1
+
+    new_note = NotesVersion(
+        version_number = new_note_version,
+        note_id = note_id,
+        title = update_payload.get("title", update_payload["title"]),
+        content = update_payload.get("content", update_payload["content"]),
+        checks_status = {},
+        version_reason = VersionReason.DRAFT,
+        time_stamp = datetime.now()
+    )
 
     try:
-        update_note(obj_id,update_payload)
+        result = notes_collection.update_one(
+            {"_id": obj_id},
+            {"$set": update_payload, "$push": {"versions": new_note.model_dump()}},
+            upsert=False
+        )
+        
+        if result.matched_count == 0:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Note not found"
+            )
+        
+        # Fetch the updated note
+        updated_note = notes_collection.find_one({"_id": obj_id})
+        if updated_note:
+            updated_note["note_id"] = str(updated_note.pop("_id"))
+            return updated_note
+        
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Note not found after update"
+        )
+        
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Could not update the note due to a database error."
+            detail=f"Could not update the note due to a database error. {e}"
         )
-    # this to do here ,
-    # first check if the note already exist
-    # if it exist then continue and so not then throw and error
-    # take all the data if update the note, whatever value is null don't update them  
-    return {"type":"success","message" : "The Draft has been made"}
+
 
 ## Needs to be implemented 
 @app.post("/notes/submit")
@@ -145,12 +172,6 @@ async def list_all_workflows():
 
     
 
-## To Do 
-
-# Now do for checks 
-
-#add checks - 
-
 @app.post("/checks/add",status_code=status.HTTP_201_CREATED)
 def add_checks(check_text : str):
     try:
@@ -177,15 +198,6 @@ async def list_all_checks():
         raise HTTPException(status = status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Internal error {e}")
     pass
     
-
-
-# list down all the checks 
-
-# run checks - 
-
-
-
-## Implementing the websockets to here 
 
 from fastapi import WebSocket, WebSocketDisconnect, APIRouter
 router = APIRouter()
@@ -286,3 +298,139 @@ async def websocket_run_all_checks(websocket: WebSocket):
 
     except WebSocketDisconnect:
         print(f"Client disconnected: {websocket.client.host}")
+
+
+
+@app.post("/api/run_all_checks")
+async def api_run_all_checks(note_id:str,title:str,user_text: str):
+    """
+    API endpoint to run all validation checks on a piece of text.
+    - Each connection is handled independently.
+    """
+    all_checks = list_checks()
+    results = {"failed": [], "passed": []}
+
+    for check in all_checks:
+        try:
+            check_prompt = check["system_prompt"]
+            result = execute_check(check_prompt, user_text=user_text)
+            check_id = str(check["check_id"])
+
+            if result.get("check_passed"):
+                results["passed"].append({
+                    "status": True,
+                    "check_id": check_id,
+                    "result": result["message"]
+                })
+            else:
+                results["failed"].append({
+                    "status": False,
+                    "check_id": check_id,
+                    "result": result["message"]
+                })
+
+    
+        except Exception as e:
+            results["failed"].append({"status": "error", "check_id": check.get('id'), "message": str(e)})
+
+    if len(results["failed"]) == 0:
+        check_status = True
+    else:
+        check_status = False
+
+    # now that the results are here , we will make the versioning to be done here 
+    latest_version = find_notes_latest_version(note_id=note_id)
+    new_note_verion = NotesVersion(
+        version_number=latest_version+1,
+        note_id=note_id,
+        title=title,
+        content=user_text,
+        checks_status=results,
+        version_reason=VersionReason.SUBMIT,
+        time_stamp=datetime.now()
+    )
+
+    update_payload = {
+        "title": title,
+        "content": user_text,
+    }
+
+    try:
+        # Convert the NotesVersion object to a dictionary before storing in MongoDB
+        new_note_version_dict = new_note_verion.model_dump()
+        result = notes_collection.update_one(
+            {"_id": ObjectId(note_id)}, 
+            {"$set": update_payload, "$push": {"versions": new_note_version_dict}}
+        )
+    except Exception as e:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Error because {e}")
+
+    updated_note = notes_collection.find_one({"_id": ObjectId(note_id)})
+
+    if updated_note:
+        updated_note["note_id"] = str(updated_note.pop("_id"))
+    else:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Note with Id {note_id} not found")
+
+    return {"status": check_status, "results": results}
+
+
+
+@app.get("/api/notes/{note_id}")
+async def api_get_note_by_id(note_id: str):
+    """
+    API endpoint to get a note by its ID.
+    """
+    note = find_note(note_id=ObjectId(note_id))
+
+    if note:
+        note["note_id"] = str(note.pop("_id"))
+        # Ensure versions have checks_status as dict
+        if "versions" in note and note["versions"]:
+            for version in note["versions"]:
+                if isinstance(version.get("checks_status"), list):
+                    version["checks_status"] = {}
+    else:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Note with Id {note_id} not found")
+
+    return note
+
+
+
+@app.get("/api/get_all_versions")
+async def api_get_all_note_versions():
+    """
+    API endpoint to get all the versions of all the notes.
+    """
+    notes = list(notes_collection.find())
+    result = []
+
+    note_versions = []
+    for note in notes:
+        note["note_id"] = str(note.pop("_id"))
+        
+        for version in note.get("versions", []):
+            # Ensure checks_status is a dictionary
+            checks_status = version.get("checks_status", {})
+            if isinstance(checks_status, list):
+                checks_status = {}
+                
+            version_data = {
+                "note_id": note["note_id"],
+                "version_number": version["version_number"],
+                "title": version["title"],
+                "content": version["content"],
+                "checks_status": checks_status,
+                "version_reason": version.get("version_reason", ""),
+                "time_stamp": str(version.get("time_stamp", ""))
+            }
+            
+            # Handle version_reason if it's an Enum
+            if hasattr(version.get("version_reason"), "value"):
+                version_data["version_reason"] = version["version_reason"].value
+                
+            note_versions.append(version_data)
+            
+        
+
+    return note_versions

@@ -19,7 +19,7 @@ checks_collection = database[__COLLECTION_NAME__]
 def _remap_id(document: Dict) -> Dict:
     """Converts a document's '_id' (ObjectId) to a string 'id'."""
     if '_id' in document:
-        document['id'] = str(document.pop('_id'))
+        document['check_id'] = str(document.pop('_id'))
     return document
 
 def add_check_to_db(check_data: Dict) -> str:

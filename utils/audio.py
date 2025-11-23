@@ -175,8 +175,18 @@ async def generate_sas_url(blob_name:str):
     
     return {"url":blob_url_with_sas}
 
+
 def download_blob(blob_name:str,connection_string = CONNECTION_STRING):
-    blob_service_client = BlobServiceClient.from_connection_string(connection_string,blob = blob_name)
-    audio_bytes = blob_service_client.download_blob().readall()
+    # Create the BlobServiceClient object which will be used to create a container client
+    blob_service_client = BlobServiceClient.from_connection_string(connection_string)
+
+    # Get a reference to a container
+    container_client = blob_service_client.get_container_client(CONTAINER_NAME)
+
+    # Get a reference to a blob
+    blob_client = container_client.get_blob_client(blob=blob_name)
+
+    # Download the blob
+    audio_bytes = blob_client.download_blob().readall()
 
     return audio_bytes
